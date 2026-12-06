@@ -268,9 +268,14 @@ def readYaml(filepath: str, allow_existing_files: bool = False):
                              "Allowed values are 'linear' or 'proportional'.")
         
         # first cooling rate
-        if not isinstance(paramsYaml["cooling_first"], float) or not 0 < paramsYaml["cooling_first"] <= 1:
-            raise TypeError(f"Invalid 'cooling_first': {paramsYaml['cooling_first']}. "
-                            "The value must be greater than 0 and less or equal to 1.")
+        if paramsYaml["T-ramp"] == "proportional":
+            if not isinstance(paramsYaml["cooling_first"], float) or not 0 < paramsYaml["cooling_first"] <= 1:
+                raise TypeError(f"Invalid 'cooling_first': {paramsYaml['cooling_first']}. "
+                                "The value must be greater than 0 and less or equal to 1.")
+        else:
+            if not isinstance(paramsYaml["cooling_first"], float) or paramsYaml["cooling_first"] <= 0:
+                raise TypeError(f"Invalid 'cooling_first': {paramsYaml['cooling_first']}. "
+                                "The value must be a positive float.")
 
         # cooling rate
         if not isinstance(paramsYaml["cooling_rate"], float) or not 0 < paramsYaml["cooling_rate"] <= 1:
