@@ -1371,27 +1371,27 @@ def read_restart_checkpoint(filename: str | Path) -> dict:
     return json.loads(first_line[len(prefix):])
 
 
-def trim_logs_to_checkpoint(log_offsets: dict[str, int],
-                            trajectory_filename: str | Path,
-                            trajectory_frames: int | None) -> None:
-    """Discard log data written after the selected restart checkpoint."""
+def trim_logs_to_checkpoint(log_offsets: dict[str, int]) -> None:
+    """Discard text-log data written after the selected restart checkpoint."""
     for filename, offset in log_offsets.items():
         path = Path(filename)
         if path.exists():
             with path.open("r+b") as log_file:
                 log_file.truncate(offset)
 
-    trajectory_path = Path(trajectory_filename)
-    if trajectory_frames is None or not trajectory_path.exists():
-        return
 
+def rebuild_trajectory_from_xyz(xyz_filename: str | Path,
+                                trajectory_filename: str | Path) -> None:
+    """Rebuild an optional ASE trajectory from the trimmed plain-XYZ log."""
+    xyz_path = Path(xyz_filename)
+    trajectory_path = Path(trajectory_filename)
     temporary_path = trajectory_path.with_name(trajectory_path.name + ".restart-tmp")
-    with Trajectory(trajectory_path, "r") as old_trajectory:
-        if trajectory_frames > len(old_trajectory):
-            raise ValueError("Trajectory has fewer frames than the restart checkpoint.")
-        with Trajectory(temporary_path, "w") as new_trajectory:
-            for frame_index in range(trajectory_frames):
-                new_trajectory.write(old_trajectory[frame_index])
+
+    with xyz_path.open("r", encoding="utf-8") as xyz_file:
+        with Trajectory(temporary_path, "w") as trajectory:
+            while atoms := _read_pq_frame(xyz_file):
+                trajectory.write(atoms)
+
     temporary_path.replace(trajectory_path)
 
 
@@ -2233,8 +2233,9 @@ outputfile: trajectory.xyz
 # Energy, temperature, and acceptance statistics. This file must not exist yet.
 logfile: output.dat
 
-# ASE binary trajectory log. This file must not exist yet.
-trajectoryfile: trajectory.traj
+# Optional ASE binary trajectory. Set to null to disable it; XYZ remains the
+# canonical structure log used for restart cleanup.
+trajectoryfile: null
 
 # Final structure written after all thermocycles. This file must not exist yet.
 final_structurefile: final_structure.xyz
@@ -3001,11 +3002,9 @@ C             0       0.0
         if append:
             for attribute, filename in checkpoint.get("output_paths", {}).items():
                 setattr(self, attribute, filename)
-            trim_logs_to_checkpoint(
-                checkpoint["log_offsets"],
-                checkpoint["output_paths"].get("trajectoryfile", self.trajectoryfile),
-                checkpoint["trajectory_frames"],
-            )
+            trim_logs_to_checkpoint(checkpoint["log_offsets"])
+            if self.trajectoryfile is not None:
+                rebuild_trajectory_from_xyz(self.outputfile, self.trajectoryfile)
             self._trajectory_frame_count = checkpoint["trajectory_frames"]
         else:
             unique_suffix = f".restart-{time_ns()}"
@@ -3093,6 +3092,8 @@ C             0       0.0
 
 
     def _write_trajectory_frame(self, trajectory, atoms: Atoms) -> None:
+        if trajectory is None:
+            return
         trajectory.write(atoms)
         self._trajectory_frame_count += 1
 
@@ -3174,14 +3175,17 @@ C             0       0.0
                 raise ValueError("cooling rates must be greater than 0 and less or equal to 1")
 
         logfile = logfile or self.logfile or "output.dat"
-        trajectory_name = trajectory_name or self.trajectoryfile or "traj_annealing.traj"
+        trajectory_name = (
+            trajectory_name if trajectory_name is not None else self.trajectoryfile
+        )
         final_structure_name = (
             final_structure_name or self.final_structurefile or "final_structure.xyz"
         )
 
         trajectory = (
             Trajectory(trajectory_name, "a", self.atoms)
-            if self.output_frequency != 0 else None
+            if trajectory_name is not None and self.output_frequency != 0
+            else None
         )
 
 
@@ -3313,7 +3317,7 @@ C             0       0.0
                 )
 
             print(f"Cycle #{cycle_number} completed after {self._elapsed_time():.2f} seconds and {step} steps.\n",
-                  f"Best energy: {cycle_best_energy:.2f} eV.\n")
+                  f"Best energy: {cycle_best_energy:16.8f} eV.\n")
 
             cycle_best.calc = self.atoms.calc
             return cycle_best
@@ -3394,12 +3398,17 @@ C             0       0.0
             raise ValueError("cooling rates must be greater than 0 and less or equal to 1")
 
         logfile = logfile or self.logfile or "output.dat"
-        trajectory_name = trajectory_name or self.trajectoryfile or "traj_annealing.traj"
+        trajectory_name = (
+            trajectory_name if trajectory_name is not None else self.trajectoryfile
+        )
         final_structure_name = (
             final_structure_name or self.final_structurefile or "final_structure.xyz"
         )
 
-        trajectory = Trajectory(trajectory_name, "a", self.atoms)
+        trajectory = (
+            Trajectory(trajectory_name, "a", self.atoms)
+            if trajectory_name is not None else None
+        )
 
 
 
@@ -3450,7 +3459,7 @@ C             0       0.0
                     "\tPermutation Acceptance Ratio\tDihedral Acceptance Ratio\n"
                 )
                 log_file.write(
-                    f"\t\t{self._elapsed_time():.3f}\t{cycle_best_energy:.2f}\tInitial structure!"
+                    f"\t\t{self._elapsed_time():.3f}\t{cycle_best_energy:16.8f}\tInitial structure!"
                     "\t0\t0\t0.0000\t0.0000\n"
                 )
                 log_file.flush()
@@ -3603,7 +3612,8 @@ C             0       0.0
                 )
 
         write(final_structure_name, self.atoms, format="extxyz", append=True)
-        trajectory.close()
+        if trajectory is not None:
+            trajectory.close()
 
         return self.atoms
 
@@ -3640,7 +3650,10 @@ C             0       0.0
             else {"rotation": 0, "permutation": 0, "dihedral": 0}
         )
         first_step = _restart_state["step"] if _restart_state is not None else 0
-        trajectory = Trajectory(self.trajectoryfile, "a", self.atoms)
+        trajectory = (
+            Trajectory(self.trajectoryfile, "a", self.atoms)
+            if self.trajectoryfile is not None else None
+        )
         
 
         print("\n Setup complete. Initial energy is {:16.8f} eV.\n".format(self.atoms.get_potential_energy()),
@@ -3758,7 +3771,8 @@ C             0       0.0
 
         self.atoms.calc = self.calculator
         write(self.final_structurefile, cycle_best, format="extxyz", append=True)
-        trajectory.close()
+        if trajectory is not None:
+            trajectory.close()
 
 
         self.atoms.calc = self.calculator
@@ -3800,7 +3814,10 @@ C             0       0.0
             else {"rotation": 0, "permutation": 0, "dihedral": 0}
         )
         first_step = _restart_state["step"] if _restart_state is not None else 0
-        trajectory = Trajectory(self.trajectoryfile, "a", self.atoms)
+        trajectory = (
+            Trajectory(self.trajectoryfile, "a", self.atoms)
+            if self.trajectoryfile is not None else None
+        )
         
 
         print("\n Setup complete. Initial energy is {:16.8f} eV.\n".format(Energy_from_dftbp_log()),
@@ -3926,7 +3943,8 @@ C             0       0.0
             )
 
         write(self.final_structurefile, cycle_best, format="extxyz", append=True)
-        trajectory.close()
+        if trajectory is not None:
+            trajectory.close()
 
         return self.atoms
 
