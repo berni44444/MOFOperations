@@ -12,7 +12,7 @@ import ase
 from packaging import version 
 
 from ase.atoms import Atoms
-from ase.io import Trajectory, write
+from ase.io import Trajectory, write, read
 from ase.data import atomic_numbers
 from ase.optimize import LBFGS
 from ase.calculators.calculator import Calculator, all_changes
@@ -305,8 +305,70 @@ def readYaml(filepath: str, allow_existing_files: bool = False):
         if not isinstance(paramsYaml["sampling_steps"], int) or paramsYaml["sampling_steps"] <= 0:
             raise TypeError(f"Invalid 'sampling_steps': {paramsYaml['sampling_steps']}. "
                             "The value must be a positive integer.")
-        
 
+        # Previous log files for sampling
+        previous_folder = paramsYaml.get("previous_log_folder") or ""
+        previous_logs_prefix = paramsYaml.get("previous_log_prefix") or ""
+        if not isinstance(previous_folder, str):
+            raise TypeError("'previous_log_folder' must be a string or null.")
+        if not isinstance(previous_logs_prefix, str):
+            raise TypeError("'previous_log_prefix' must be a string or null.")
+
+        def previous_path(name: str) -> Path | None:
+            filename = paramsYaml.get(name)
+            if filename is None:
+                return None
+            if not isinstance(filename, str) or not filename:
+                raise TypeError(f"'{name}' must be a non-empty filename or null.")
+            return Path(previous_folder or ".") / f"{previous_logs_prefix}{filename}"
+
+        if not isinstance(paramsYaml["read_previous_logs"], bool):
+            raise TypeError(f"Invalid 'read_previous_logs': {paramsYaml['read_previous_logs']}. "
+                            "The value must be a boolean.")
+
+        def previous_array(name: str) -> np.ndarray | None:
+            values = paramsYaml.get(name)
+            if values is None:
+                return None
+            array = np.asarray(values)
+            if array.ndim != 1 or (
+                array.size
+                and (
+                    not np.issubdtype(array.dtype, np.integer)
+                    or np.issubdtype(array.dtype, np.bool_)
+                )
+            ):
+                raise TypeError(f"'{name}' must be a one-dimensional integer array or null.")
+            return array.astype(int, copy=True)
+
+        paramsYaml["previous_arrays"] = {
+            "orientation": previous_array("previous_orientation_array"),
+            "dihedral": previous_array("previous_dihedral_array"),
+            "permutation": previous_array("previous_permutation_array"),
+        }
+
+        if paramsYaml["read_previous_logs"]:
+            previous_logs = {
+                "log": previous_path("previous_log_file"),
+                "orientation": previous_path("previous_orientation_log_file"),
+                "dihedral": previous_path("previous_dihedral_log_file"),
+                "permutation": previous_path("previous_permutation_log_file"),
+                "final_structure": previous_path("previous_final_structure_file"),
+                "xyz": previous_path("previous_xyz_log_file"),
+                "optimization_steps": previous_path("previous_optimization_steps_log_file"),
+            }
+            paramsYaml["previous_logs"] = previous_logs
+        else:
+            paramsYaml["previous_logs"] = {
+                "log": None,
+                "orientation": None,
+                "dihedral": None,
+                "permutation": None,
+                "final_structure": None,
+                "xyz": None,
+                "optimization_steps": None,
+            }
+            Warning("No previous logs read! Starting sampling with the default orientation logs!")
 
 
     # weights
@@ -414,19 +476,35 @@ def _read_pq_frame(file) -> Atoms | None:
     return atoms
 
 
-def pq_reader(filename: str) -> Atoms:
+def pq_reader(filename: str | Path) -> Atoms:
     """
-    Read a .xyz file in the PQ format and return an Atoms object.
+    Read a PQ-style or standard XYZ file and return an Atoms object.
 
     Args:
-        filename (str): path to the .xyz file
+        filename (str | Path): path to .xyz file
 
     Returns:
         Atoms: Atoms object
+
+    Raises:
+        ValueError: If neither the PQ parser nor ASE can read the file.
     """
 
-    with open(filename, "r", encoding="utf-8") as file:
-        return _read_pq_frame(file)
+    try:
+        with Path(filename).open("r", encoding="utf-8") as file:
+            atoms = _read_pq_frame(file)
+        if atoms is None:
+            raise EOFError("The file contains no PQ frame.")
+        return atoms
+    except Exception as pq_error:
+        try:
+            return read(filename, index=0)
+        except Exception as ase_error:
+            raise ValueError(
+                f"Could not read '{filename}' as PQ ({type(pq_error).__name__}: "
+                f"{pq_error}) or as an ASE-readable XYZ file "
+                f"({type(ase_error).__name__}: {ase_error})."
+            ) from ase_error
 
 
 
@@ -2168,6 +2246,9 @@ class MOF:
         self.dftbp_temporary_optimization_log_file = None
         self.restart_interval = 0
         self.restart_files = None
+        self.read_previous_logs = False
+        self.previous_logs = {}
+        self.previous_arrays = {}
         self._trajectory_frame_count = 0
         self.configuration_file = None
         self.seed = None
@@ -2286,6 +2367,22 @@ number_of_thermocycles: 10
 # Parameters used by constant-temperature sampling modes.
 Tsampling: 298.15
 sampling_steps: 10000
+
+# Optional previous-run files used to initialize constant-temperature sampling.
+# Leave the filenames null to start with the configured initial structure/logs
+read_previous_logs: True
+previous_orientation_array: null
+previous_dihedral_array: null
+previous_permutation_array: null
+previous_log_folder: null
+previous_log_prefix: ""
+previous_log_file: null
+previous_orientation_log_file: null
+previous_dihedral_log_file: null
+previous_permutation_log_file: null
+previous_final_structure_file: null
+previous_xyz_log_file: null
+previous_optimization_steps_log_file: null
 
 # Relative frequencies of permutation, rotation, and dihedral moves.
 weight_permutation: 1.0
@@ -2517,6 +2614,8 @@ C             0       0.0
                 "restart_logfile",
             )
         }
+        self.previous_logs = paramsYaml.get("previous_logs", {})
+        self.previous_arrays = paramsYaml.get("previous_arrays", {})
 
         self.fmax = float(paramsYaml["fmax"])
 
@@ -2554,6 +2653,8 @@ C             0       0.0
 
             self.sampling_steps = int(paramsYaml["sampling_steps"])
 
+            self.read_previous_logs = bool(paramsYaml["read_previous_logs"])
+
         if self.job_type == "annealing" or self.job_type == "sampling_constant_T":
             from mace.calculators import mace_mp
 
@@ -2574,6 +2675,35 @@ C             0       0.0
 
 
         self.__set_moldescriptor__(paramsYaml["moldescriptor_file"])
+
+        if self.read_previous_logs:
+            for name, attribute in (
+                ("orientation", "rotational_log"),
+                ("dihedral", "dihedral_log"),
+                ("permutation", "permutation_log"),
+            ):
+                values = self.previous_arrays.get(name)
+                if values is None:
+                    continue
+
+                current = getattr(self, attribute)
+                if values.shape != current.shape:
+                    raise ValueError(
+                        f"Previous {name} array has shape {values.shape}; "
+                        f"expected {current.shape}."
+                    )
+                if name == "orientation" and np.any((values < 0) | (values > 3)):
+                    raise ValueError("Previous orientation values must be between 0 and 3.")
+                if name == "dihedral" and np.any((values < 0) | (values > 1)):
+                    raise ValueError("Previous dihedral values must be 0 or 1.")
+                if name == "permutation" and not np.array_equal(
+                    np.sort(values), np.sort(current)
+                ):
+                    raise ValueError(
+                        "Previous permutation array must contain the same residue "
+                        "types as the configured permutation log."
+                    )
+                current[:] = values
 
 
         if "dftb" not in self.job_type:
@@ -2967,7 +3097,9 @@ C             0       0.0
         if self.job_type == "annealing":
             return self.thermocycle()
         elif self.job_type == "sampling_constant_T":
-            return self.sampling_constant_T()
+            return self.sampling_constant_T(
+                read_final_structure_logs=self.read_previous_logs
+            )
         elif self.job_type == "annealing_dftbp":
             return self.thermocycle_dftbp()
         elif self.job_type == "sampling_constant_T_dftbp":
@@ -3079,7 +3211,7 @@ C             0       0.0
         if self.job_type == "annealing":
             return self.thermocycle(_restart_state=checkpoint)
         if self.job_type == "sampling_constant_T":
-            return self.sampling_constant_T(_restart_state=checkpoint)
+            return self.sampling_constant_T(read_final_structure_logs=self.read_previous_logs,_restart_state=checkpoint)
         if self.job_type == "annealing_dftbp":
             return self.thermocycle_dftbp(_restart_state=checkpoint)
         if self.job_type == "sampling_constant_T_dftbp":
@@ -3624,6 +3756,14 @@ C             0       0.0
 
 
     def sampling_constant_T(self,
+                            read_final_structure_logs: bool = True,
+                            xyz_file: str | Path | None = None,
+                            optimization_steps_file: str | Path | None = None,
+                            final_structure_file: str | Path | None = None,
+                            simulation_log_file: str | Path | None = None,
+                            rotational_log_file: str | Path | None = None,
+                            permutation_log_file: str | Path | None = None,
+                            dihedral_log_file: str | Path | None = None,
                             _restart_state: dict | None = None) -> Atoms:
         """Run a constant-temperature sampling simulation.
 
@@ -3633,6 +3773,63 @@ C             0       0.0
 
         if self.atoms is None:
             raise ValueError("The structure must be loaded before sampling")
+
+        has_previous_arrays = any(
+            values is not None for values in (self.previous_arrays or {}).values()
+        )
+        if read_final_structure_logs and not has_previous_arrays:
+            previous_files = self.previous_logs or {}
+            files = {
+                "log": simulation_log_file or previous_files.get("log"),
+                "orientation": rotational_log_file or previous_files.get("orientation"),
+                "dihedral": dihedral_log_file or previous_files.get("dihedral"),
+                "permutation": permutation_log_file or previous_files.get("permutation"),
+                "final_structure": final_structure_file or previous_files.get("final_structure"),
+                "xyz": xyz_file or previous_files.get("xyz"),
+                "optimization_steps": optimization_steps_file or previous_files.get("optimization_steps"),
+            }
+            
+            required_files = ("log", "xyz", "optimization_steps", "final_structure")
+            configured_required_files = [
+                name for name in required_files if files[name] is not None
+            ]
+            if configured_required_files and len(configured_required_files) != len(required_files):
+                missing_files = [name for name in required_files if files[name] is None]
+                raise ValueError(
+                    "Previous sampling data requires these files: "
+                    + ", ".join(required_files)
+                    + ". Missing: "
+                    + ", ".join(missing_files)
+                    + "."
+                )
+
+            if configured_required_files:
+                final_structure_data = get_final_structure_logs(
+                    xyz_log_file=files["xyz"],
+                    optimization_steps_log_file=files["optimization_steps"],
+                    xyz_final_structure=files["final_structure"],
+                    log_filename=files["log"],
+                    dihedral_log_file=files["dihedral"],
+                    rotation_log_file=files["orientation"],
+                    permutation_log_file=files["permutation"],
+                )
+
+                for column, attribute in (
+                    ("rotation_log", "rotational_log"),
+                    ("permutation_log", "permutation_log"),
+                    ("dihedral_log", "dihedral_log"),
+                ):
+                    if column in final_structure_data and final_structure_data[column] is not None:
+                        setattr(
+                            self,
+                            attribute,
+                            np.asarray(final_structure_data[column], dtype=int),
+                        )
+
+
+        else:
+            Warning("No previous logs read! Starting sampling with the default orientation logs!")
+
 
         cycle_best = self.atoms.copy()
         cycle_number = 0
@@ -4108,6 +4305,35 @@ def read_output_log(log_filename: str | Path,
         accepted_steps_by_cycle.update(
             zip(cycles_with_accepted_moves, accepted_changes_MC_steps_by_cycle)
         )
+
+        def count_pq_frames(filename: str | Path) -> int:
+            frame_count = 0
+            with Path(filename).open("r", encoding="utf-8") as frame_file:
+                while header := frame_file.readline():
+                    fields = header.split()
+                    if len(fields) != 7:
+                        raise ValueError(f"Invalid PQ frame header: {header.rstrip()!r}")
+                    atom_count = int(fields[0])
+                    if not frame_file.readline():
+                        raise EOFError("Unexpected end of PQ frame after header.")
+                    for atom_index in range(atom_count):
+                        if not frame_file.readline():
+                            raise EOFError(
+                                f"Unexpected end of PQ frame after {atom_index} of "
+                                f"{atom_count} atoms."
+                            )
+                    frame_count += 1
+            return frame_count
+
+        trajectory_frame_count = count_pq_frames(xyz_log_file)
+        logged_step_count = len(accepted_changes_MC_steps)
+        if trajectory_frame_count < logged_step_count:
+            raise EOFError(
+                f"The PQ trajectory contains {trajectory_frame_count} frames for "
+                f"{logged_step_count} optimization-step entries."
+            )
+        initial_frames_remaining = trajectory_frame_count - logged_step_count
+
         with Path(xyz_log_file).open("r", encoding="utf-8") as xyz_file:
             def next_frame() -> Atoms:
                 frame = _read_pq_frame(xyz_file)
@@ -4132,11 +4358,9 @@ def read_output_log(log_filename: str | Path,
                             f"{cycle_number}."
                         )
 
-                    if (
-                        previous_snapshot is None
-                        or cycle_number in cycles_with_accepted_moves
-                    ):
+                    if initial_frames_remaining > 0:
                         previous_snapshot = next_frame()
+                        initial_frames_remaining -= 1
                     previous_cycle = cycle_number
 
                 if step in accepted_steps_by_cycle[cycle_number]:
@@ -4349,13 +4573,37 @@ def get_final_structure_logs(xyz_log_file: str | Path,
     precision = len(str(cellpar_ref[0]).split(".")[1])
     cellpar_final_truncated = (np.trunc(cellpar_final * 10**precision) / 10**precision)
     final_structure.set_cell(cellpar_to_cell(cellpar_final_truncated),scale_atoms=False)
-    
-    index_of_final_structure = df.index[df["atoms"] == final_structure].tolist()
-    if len(index_of_final_structure) > 1:
-        index_of_final_structure = index_of_final_structure[0]  # Take the first occurrence if multiple matches are found
 
-    if not index_of_final_structure:
-        raise ValueError(f"Final structure not found in the data.")
+    position_tolerance = 10 ** (-precision)
+    cell_tolerance = 10 ** (-precision)
+
+    def final_structure_matches(candidate: Atoms) -> bool:
+        if candidate is None or len(candidate) != len(final_structure):
+            return False
+        if candidate.get_chemical_symbols() != final_structure.get_chemical_symbols():
+            return False
+        if not np.allclose(
+            candidate.get_positions(),
+            final_structure.get_positions(),
+            rtol=0.0,
+            atol=position_tolerance,
+        ):
+            return False
+        return np.allclose(
+            candidate.get_cell().array,
+            final_structure.get_cell().array,
+            rtol=0.0,
+            atol=cell_tolerance,
+        )
+
+    matching_indices = [
+        index
+        for index, candidate in df["atoms"].items()
+        if final_structure_matches(candidate)
+    ]
+    if not matching_indices:
+        raise ValueError("Final structure not found in the data.")
+    index_of_final_structure = matching_indices[0]
 
     return df.iloc[index_of_final_structure]  # Return the row(s) with the final structure/logs
 
